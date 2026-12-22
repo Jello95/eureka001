@@ -1,0 +1,27 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {handle}=require('../api/lib/http');
+const {blank,AppError,validateWorkspace,principal}=require('../api/lib/model');
+const {answer}=require('../api/lib/ai');
+function mockStore(){const m=new Map();let n=0;return {read:async k=>structuredClone(m.get(k)||{value:null,version:null}),write:async(k,value,v)=>{if((m.get(k)?.version||null)!==v)throw new AppError(409,'conflict');const version='"'+(++n)+'"';m.set(k,{value:structuredClone(value),version});return version;},remove:async(k,v)=>{if((m.get(k)?.version||null)!==v)throw new AppError(409,'conflict');m.delete(k);}};}
+function request(method,body,user='alice',roles=['authenticated','pilot'],additional={}){
+ return {method,body,headers:{'content-type':'application/json','x-basepath-request':'1','sec-fetch-site':'same-origin',...(user?{'x-ms-client-principal':Buffer.from(JSON.stringify({userId:user,identityProvider:'aad',userRoles:roles})).toString('base64')}:{}),...additional}};
+}
+const parse=r=>JSON.parse(r.body);
+test('deny anonymous and signed-in nonpilot API requests',async()=>{const store=mockStore();assert.equal((await handle('workspace',request('GET',undefined,null),{},{store})).status,401);assert.equal((await handle('workspace',request('GET',undefined,'bob',['authenticated']),{},{store})).status,403);});
+test('workspace persists per identity and cannot overwrite another account',async()=>{const store=mockStore(),w=blank();w.lessons=['policy'];const saved=await handle('workspace',request('PUT',{workspace:w,version:null}),{},{store});assert.equal(saved.status,200);const r=await handle('workspace',request('GET'),{},{store});assert.deepEqual(parse(r).workspace.lessons,['policy']);const b=await handle('workspace',request('GET',undefined,'bob'),{},{store});assert.deepEqual(parse(b).workspace,blank());assert.equal(parse(b).version,null);});
+test('stale writes and deletes fail without clobbering data',async()=>{const store=mockStore(),w=blank(),r=await handle('workspace',request('PUT',{workspace:w,version:null}),{},{store});const v=parse(r).version;assert.equal((await handle('workspace',request('PUT',{workspace:w,version:null}),{},{store})).status,409);assert.equal((await handle('workspace',request('DELETE',{version:null}),{},{store})).status,409);assert.equal((await handle('workspace',request('DELETE',{version:v}),{},{store})).status,200);assert.equal(parse(await handle('workspace',request('GET'),{},{store})).version,null);});
+test('reject cross-site writes and incorrect custom header',async()=>{const store=mockStore(),body={workspace:blank(),version:null};assert.equal((await handle('workspace',request('PUT',body,'alice',['authenticated','pilot'],{'sec-fetch-site':'cross-site'}),{},{store})).status,403);assert.equal((await handle('workspace',request('PUT',body,'alice',['authenticated','pilot'],{'x-basepath-request':'0'}),{},{store})).status,403);});
+test('reject invalid workspace payload and oversize request',async()=>{const store=mockStore();assert.equal((await handle('workspace',request('PUT',{workspace:{...blank(),lessons:['unknown']},version:null}),{},{store})).status,400);assert.equal((await handle('workspace',request('PUT',{workspace:blank(),version:null,padding:'x'.repeat(310000)}),{},{store})).status,413);assert.throws(()=>validateWorkspace({...blank(),portfolio:[{id:'x'}]}));});
+test('malformed identity header does not authenticate',()=>{assert.equal(principal({headers:{'x-ms-client-principal':'garbage'}}),null);});
+test('AI fails clearly if credentials are absent',async()=>{const store=mockStore();const old=process.env.BASEPATH_AI_ENDPOINT;delete process.env.BASEPATH_AI_ENDPOINT;try{const r=await handle('assistant',request('POST',{question:'How does NOI work?'}),{},{store});assert.equal(r.status,503);assert.match(parse(r).error,/not configured/);}finally{if(old!==undefined)process.env.BASEPATH_AI_ENDPOINT=old;}});
+test('AI uses server-only model credentials, restricts citations and enforces quota',async()=>{
+ const old={...process.env};Object.assign(process.env,{BASEPATH_AI_ENDPOINT:'https://example.openai.azure.com',BASEPATH_AI_KEY:'server-only-test-key',BASEPATH_AI_DEPLOYMENT:'test-deployment',BASEPATH_AI_USER_DAILY_LIMIT:'1',BASEPATH_AI_GLOBAL_DAILY_LIMIT:'2'});
+ const store=mockStore();try{
+ const fetcher=async(url,opts)=>{assert.equal(url.hostname,'example.openai.azure.com');assert.equal(opts.headers['api-key'],'server-only-test-key');assert.equal(JSON.parse(opts.body).model,'test-deployment');return {ok:true,json:async()=>({choices:[{message:{content:'Verify with [HPD]. Unknown [FAKE].'}}]})};};
+ const r=await handle('assistant',request('POST',{question:'What should I verify?'}),{},{store,fetcher});assert.equal(r.status,200);assert.deepEqual(parse(r).sources.map(s=>s.id),['HPD']);assert.ok(!r.body.includes('server-only-test-key'));
+ assert.equal((await handle('assistant',request('POST',{question:'again'}),{},{store,fetcher})).status,429);
+ assert.equal((await handle('assistant',request('POST',{question:'again'},'bob'),{},{store,fetcher})).status,200);
+ assert.equal((await handle('assistant',request('POST',{question:'again'},'charlie'),{},{store,fetcher})).status,429);
+ }finally{for(const k of Object.keys(process.env))if(k.startsWith('BASEPATH_AI_')&&!(k in old))delete process.env[k];for(const [k,v] of Object.entries(old))if(k.startsWith('BASEPATH_AI_'))process.env[k]=v;}
+});
